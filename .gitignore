@@ -1,0 +1,9 @@
+# Binaries
+/bin/
+*.exe
+*.dll
+*.so
+*.dylib
+
+# `go build` drops a binary named after the module.
+/wdbps
