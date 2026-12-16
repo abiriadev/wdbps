@@ -31,9 +31,11 @@ type session struct {
 	outline *ggui.StateValue[[]node]
 	// back is the pages a jump was made from, the latest last.
 	back *ggui.StateValue[[]int]
-	// texts is the text of the pages read so far, for find.
+	// texts is the text of the pages read so far, for find and selected.
 	texts *texts
 	find  *finder
+	// selected is the text selected.
+	selected *ggui.StateValue[selection]
 }
 
 // Zooms the toolbar and the keyboard step by.
@@ -46,14 +48,15 @@ var (
 
 func newSession(r *Reader, left recent.Entry, doc ggpdf.Document) *session {
 	s := &session{
-		r:       r,
-		path:    left.Path,
-		doc:     doc,
-		view:    pdfview.New(doc),
-		left:    left,
-		outline: ggui.State([]node(nil)),
-		back:    ggui.State([]int(nil)),
-		texts:   newTexts(doc),
+		r:        r,
+		path:     left.Path,
+		doc:      doc,
+		view:     pdfview.New(doc),
+		left:     left,
+		outline:  ggui.State([]node(nil)),
+		back:     ggui.State([]int(nil)),
+		texts:    newTexts(doc),
+		selected: ggui.State(noSelection),
 	}
 	s.find = newFinder(s)
 	s.view.SetOverlay(s.overlay)
@@ -194,6 +197,9 @@ func (s *session) shortcuts(content ggui.Widget) ggui.Widget {
 		Add(ggui.MustChord("shift+f3"), do(func(u ggui.UI) { s.find.step(u, -1) })).
 		Add(ggui.MustChord("cmd+g"), do(func(u ggui.UI) { s.find.step(u, 1) })).
 		Add(ggui.MustChord("cmd+shift+g"), do(func(u ggui.UI) { s.find.step(u, -1) })).
+		Add(ggui.MustChord("cmd+c"), do(s.copySelection)).
+		Add(ggui.MustChord("cmd+a"), do(s.selectPage)).
+		Add(ggui.MustChord("escape"), do(func(u ggui.UI) { u.Set(s.selected, noSelection) })).
 		Add(ggui.MustChord("cmd+w"), do(s.r.Close))
 }
 
@@ -239,16 +245,21 @@ func (s *session) follow(u ggui.UI, t ggpdf.Target, uri string) {
 }
 
 // overlay is what lies over a page near the window: what a search found
-// on it, and its links, which a tap follows.
+// on it, the text selected, and its links; a tap on a link follows it and
+// a drag elsewhere selects text.
 func (s *session) overlay(page int) ggui.Widget {
 	return ggui.Component(func(b ggui.Build) ggui.Widget {
 		links := ggui.State([]ggpdf.Link(nil))
+		text := ggui.State[*ggpdf.Text](nil)
 		ctx, cancel := context.WithCancel(context.Background())
 		b.OnCleanup(cancel)
 		port := b.Port()
 		go func() {
 			if loaded, err := s.doc.Links(ctx, page); err == nil {
 				port.Post(func(u ggui.UI) { u.Set(links, loaded) })
+			}
+			if loaded, err := s.texts.page(ctx, page); err == nil {
+				port.Post(func(u ggui.UI) { u.Set(text, loaded) })
 			}
 		}()
 		areas := ggui.Map(links, func(links []ggpdf.Link) []ggpdf.Rect {
@@ -258,21 +269,12 @@ func (s *session) overlay(page int) ggui.Widget {
 			}
 			return areas
 		})
-		follow := pdfview.Pointer(s.view, func(u ggui.UI, ev ggui.PointerEvent, at ggpdf.Point) bool {
-			link, ok := ggpdf.LinkAt(u.Peek(links), at)
-			if !ok {
-				return false
-			}
-			if ev.Kind == ggui.PointerTap {
-				s.follow(u, link.Target, link.URI)
-			}
-			return true
-		})
 		hits, current := s.find.on(page)
 		return widget.Stack().Expand().
 			Over(pdfview.Highlights(s.view, hits, hitFill)).
 			Over(pdfview.Highlights(s.view, current, currentFill)).
+			Over(pdfview.Highlights(s.view, s.selectionOn(page, text), selectionFill)).
 			Over(pdfview.Highlights(s.view, areas, linkFill)).
-			Over(follow)
+			Over(pdfview.Pointer(s.view, s.pointer(page, text, links)))
 	})
 }
