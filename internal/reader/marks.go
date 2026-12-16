@@ -64,37 +64,91 @@ var noPick = pick{page: -1}
 
 // marks are the annotations of the document being read: those read so
 // far, the one chosen, and whether there are changes to save.
+//
+// What reads or changes the document runs away from the UI goroutine, one
+// thing at a time in the order it was asked for, so that a save writes
+// every change asked for before it and an edit follows the one before.
+// An edit shows at once in pages, before the document has it.
 type marks struct {
 	s *session
 	// an changes the document's annotations, nil for a document that
 	// cannot be changed.
 	an ggpdf.Annotator
-	// pages are the annotations of the pages read so far.
-	pages *ggui.StateValue[map[int][]ggpdf.Annotation]
-	// reading are the pages whose annotations are being read. UI goroutine
-	// only.
-	reading map[int]bool
-	chosen  *ggui.StateValue[pick]
-	// dirty says the document has changes it has not been saved with.
+	// pages are the annotations of the pages read so far, with the edits
+	// made since.
+	pages  *ggui.StateValue[map[int][]ggpdf.Annotation]
+	chosen *ggui.StateValue[pick]
+	// dirty says the document has changes it has not been saved with,
+	// from the moment one is asked for.
 	dirty *ggui.StateValue[bool]
-	// saving says a save is being written.
-	saving *ggui.StateValue[bool]
 	// asking is whether the question about unsaved changes is up.
 	asking *ggui.StateValue[bool]
+
+	// The rest is the UI goroutine's alone.
+
+	// last is closed once the last thing asked of the document is done.
+	last chan struct{}
+	// reading are the pages whose annotations are being read.
+	reading map[int]bool
+	// edits counts the edits of each page, so that a reading made before
+	// the last of them is not taken for the page's annotations.
+	edits map[int]int
+	// changes counts every edit, so that a save tells whether one was
+	// made while it was written.
+	changes int
+	// shifted are the pages an annotation was removed from and that are
+	// not read again since: the others there may have other IDs now, as
+	// for a document that numbers them.
+	shifted map[int]bool
+	// flush commits the comment being typed, nil when none is.
+	flush func(ggui.UI)
+	// stopped says the document was let go: what is still done to it
+	// shows nowhere.
+	stopped bool
 }
 
 func newMarks(s *session) *marks {
 	an, _ := s.doc.(ggpdf.Annotator)
+	done := make(chan struct{})
+	close(done)
 	return &marks{
 		s:       s,
 		an:      an,
 		pages:   ggui.State(map[int][]ggpdf.Annotation{}),
-		reading: map[int]bool{},
 		chosen:  ggui.State(noPick),
 		dirty:   ggui.State(false),
-		saving:  ggui.State(false),
 		asking:  ggui.State(false),
+		last:    done,
+		reading: map[int]bool{},
+		edits:   map[int]int{},
+		shifted: map[int]bool{},
 	}
+}
+
+// queue runs job after everything asked of the document before it, away
+// from the UI goroutine, and then, unless the document was let go, after
+// on the UI goroutine with what job returned.
+func (m *marks) queue(job func(context.Context) error, after func(ggui.UI, error)) {
+	prev, next := m.last, make(chan struct{})
+	m.last = next
+	port := m.s.r.port
+	go func() {
+		<-prev
+		err := job(context.Background())
+		close(next)
+		port.Post(func(u ggui.UI) {
+			if !m.stopped {
+				after(u, err)
+			}
+		})
+	}()
+}
+
+// stop lets the document go: what is still asked of it is done, and the
+// channel returned is closed once it is, after which it may be closed.
+func (m *marks) stop() <-chan struct{} {
+	m.stopped = true
+	return m.last
 }
 
 // load reads the annotations of a page, unless they are read or being
@@ -109,23 +163,35 @@ func (m *marks) load(u ggui.UI, page int) {
 	m.reread(page)
 }
 
-// reread reads the annotations of a page again, as after a change.
+// reread reads the annotations of a page again, as after a change. What
+// it reads is dropped if the page was edited again since it was asked
+// for: the reading that edit asks for comes after.
 func (m *marks) reread(page int) {
 	m.reading[page] = true
-	port := m.s.r.port
-	go func() {
-		got, err := m.an.Annotations(context.Background(), page)
-		port.Post(func(u ggui.UI) {
-			delete(m.reading, page)
-			if err != nil {
-				m.failed(u, "read the annotations of page %d", page, err)
-				return
-			}
-			pages := maps.Clone(u.Peek(m.pages))
-			pages[page] = got
-			u.Set(m.pages, pages)
-		})
-	}()
+	edits := m.edits[page]
+	var got []ggpdf.Annotation
+	m.queue(func(ctx context.Context) (err error) {
+		got, err = m.an.Annotations(ctx, page)
+		return err
+	}, func(u ggui.UI, err error) {
+		if m.edits[page] != edits {
+			return
+		}
+		delete(m.reading, page)
+		delete(m.shifted, page)
+		if err != nil {
+			m.failed(u, "read the annotations of page %d", page, err)
+			return
+		}
+		m.set(u, page, got)
+	})
+}
+
+// set gives a page the annotations it has.
+func (m *marks) set(u ggui.UI, page int, annotations []ggpdf.Annotation) {
+	pages := maps.Clone(u.Peek(m.pages))
+	pages[page] = annotations
+	u.Set(m.pages, pages)
 }
 
 // failed says in the status line what could not be done.
@@ -133,29 +199,20 @@ func (m *marks) failed(u ggui.UI, what string, page int, err error) {
 	u.Set(m.s.r.status, status{failed: fmt.Sprintf("Could not "+what+": %v", page+1, err)})
 }
 
-// changed is what follows a change of a page's annotations: the page is
-// drawn again with them, read again, and the document has a change to
-// save.
-func (m *marks) changed(u ggui.UI, page int) {
-	m.s.view.Redraw(u, page)
-	m.reread(page)
+// change asks the document for an edit of a page's annotations, which
+// is a change to save from now on; once it is made, the page is drawn
+// again and read again.
+func (m *marks) change(u ggui.UI, what string, page int, fn func(context.Context) error) {
+	m.edits[page]++
+	m.changes++
 	u.Set(m.dirty, true)
-}
-
-// change runs fn, which changes the annotations of a page, away from the
-// UI goroutine, and then what follows a change.
-func (m *marks) change(what string, page int, fn func(context.Context) error) {
-	port := m.s.r.port
-	go func() {
-		err := fn(context.Background())
-		port.Post(func(u ggui.UI) {
-			if err != nil {
-				m.failed(u, what, page, err)
-				return
-			}
-			m.changed(u, page)
-		})
-	}()
+	m.queue(fn, func(u ggui.UI, err error) {
+		if err != nil {
+			m.failed(u, what, page, err)
+		}
+		m.s.view.Redraw(u, page)
+	})
+	m.reread(page)
 }
 
 // canMark says whether the text selected can be marked.
@@ -175,7 +232,7 @@ func (m *marks) mark(u ggui.UI, kind ggpdf.AnnotationKind) {
 	}
 	a := ggpdf.Annotation{Kind: kind, Lines: text.Areas(sel.run()), Color: colorFor(kind)}
 	u.Set(m.s.selected, noSelection)
-	m.change("mark the text on page %d", sel.page, func(ctx context.Context) error {
+	m.change(u, "mark the text on page %d", sel.page, func(ctx context.Context) error {
 		_, err := m.an.AddAnnotation(ctx, sel.page, a)
 		return err
 	})
@@ -208,6 +265,10 @@ func at(annotations []ggpdf.Annotation, p ggpdf.Point) (ggpdf.Annotation, bool) 
 // choose chooses the annotation of a page under a point, or none when
 // there is none there, and reports whether there was.
 func (m *marks) choose(u ggui.UI, page int, p ggpdf.Point) bool {
+	if m.shifted[page] {
+		// Chosen now, it could be another once read again.
+		return false
+	}
 	a, ok := at(u.Peek(m.pages)[page], p)
 	if !ok {
 		u.Set(m.chosen, noPick)
@@ -246,16 +307,23 @@ func (m *marks) chosenOn(page int) ggui.Source[[]ggpdf.Rect] {
 	})
 }
 
-// update gives the annotation chosen what fn makes of it.
-func (m *marks) update(u ggui.UI, fn func(*ggpdf.Annotation)) {
-	page := u.Peek(m.chosen).page
-	a, ok := find(u.Peek(m.pages), u.Peek(m.chosen))
-	if !ok {
+// update gives the annotation picked what fn makes of it: in pages at
+// once, so that the next edit starts from it, and in the document after
+// what was asked of it before.
+func (m *marks) update(u ggui.UI, at pick, fn func(*ggpdf.Annotation)) {
+	if m.an == nil || at.page < 0 {
 		return
 	}
-	fn(&a)
-	m.change("change an annotation on page %d", page, func(ctx context.Context) error {
-		return m.an.UpdateAnnotation(ctx, page, a)
+	annotations := slices.Clone(u.Peek(m.pages)[at.page])
+	i := slices.IndexFunc(annotations, func(a ggpdf.Annotation) bool { return a.ID == at.id })
+	if i < 0 {
+		return
+	}
+	fn(&annotations[i])
+	a := annotations[i]
+	m.set(u, at.page, annotations)
+	m.change(u, "change an annotation on page %d", at.page, func(ctx context.Context) error {
+		return m.an.UpdateAnnotation(ctx, at.page, a)
 	})
 }
 
@@ -265,34 +333,46 @@ func (m *marks) remove(u ggui.UI) {
 	if c.page < 0 || m.an == nil {
 		return
 	}
+	m.shifted[c.page] = true
 	u.Set(m.chosen, noPick)
-	m.change("remove an annotation from page %d", c.page, func(ctx context.Context) error {
+	annotations := slices.DeleteFunc(slices.Clone(u.Peek(m.pages)[c.page]), func(a ggpdf.Annotation) bool { return a.ID == c.id })
+	m.set(u, c.page, annotations)
+	m.change(u, "remove an annotation from page %d", c.page, func(ctx context.Context) error {
 		return m.an.RemoveAnnotation(ctx, c.page, c.id)
 	})
 }
 
-// save writes the document, with its changes, over its file, and then
-// runs then, if it is not nil, once it is written.
+// commit commits the comment being typed, if one is.
+func (m *marks) commit(u ggui.UI) {
+	if m.flush != nil {
+		m.flush(u)
+	}
+}
+
+// save writes the document, with every change asked for before it and
+// the comment being typed, over its file, and then runs then, if it is
+// not nil, once it is written.
 func (m *marks) save(u ggui.UI, then func(ggui.UI)) {
-	if m.an == nil || u.Peek(m.saving) {
+	if m.an == nil {
 		return
 	}
-	u.Set(m.saving, true)
-	port, path := m.s.r.port, m.s.path
-	go func() {
-		err := replace(path, func(w io.Writer) error { return m.an.Save(context.Background(), w) })
-		port.Post(func(u ggui.UI) {
-			u.Set(m.saving, false)
-			if err != nil {
-				u.Set(m.s.r.status, status{failed: fmt.Sprintf("Could not save %s: %v", filepath.Base(path), err)})
-				return
-			}
+	m.commit(u)
+	changes, path := m.changes, m.s.path
+	m.queue(func(ctx context.Context) error {
+		return replace(path, func(w io.Writer) error { return m.an.Save(ctx, w) })
+	}, func(u ggui.UI, err error) {
+		if err != nil {
+			u.Set(m.s.r.status, status{failed: fmt.Sprintf("Could not save %s: %v", filepath.Base(path), err)})
+			return
+		}
+		// An edit asked for while it was written is not in the file.
+		if m.changes == changes {
 			u.Set(m.dirty, false)
-			if then != nil {
-				then(u)
-			}
-		})
-	}()
+		}
+		if then != nil {
+			then(u)
+		}
+	})
 }
 
 // replace writes a file anew with write: into a file beside it, which
@@ -327,6 +407,7 @@ func replace(path string, write func(io.Writer) error) error {
 // leave runs then once the changes are saved or let go: at once when
 // there are none, and otherwise after asking.
 func (m *marks) leave(u ggui.UI, then func(ggui.UI)) {
+	m.commit(u)
 	if !u.Peek(m.dirty) {
 		then(u)
 		return
@@ -363,59 +444,70 @@ func (m *marks) tools() ggui.Widget {
 	).Space(0.5).Align(widget.AlignCenter)
 }
 
+// comment gives the annotation picked a comment, if it has another.
+func (m *marks) comment(u ggui.UI, at pick, text string) {
+	if a, ok := find(u.Peek(m.pages), at); ok && a.Contents != text {
+		m.update(u, at, func(a *ggpdf.Annotation) { a.Contents = text })
+	}
+}
+
 // panel is the row, below the toolbar, that shows the annotation chosen:
 // its comment, its colour, and the button that removes it.
 func (m *marks) panel() ggui.Widget {
-	// Built again for another annotation, or when its comment changes, but
-	// not when only another annotation of its page does.
+	// Built again for another annotation, not for an edit of this one, so
+	// that the field keeps the focus.
 	type shown struct {
 		at    pick
 		found bool
-		a     struct {
-			kind     ggpdf.AnnotationKind
-			contents string
-		}
+		kind  ggpdf.AnnotationKind
 	}
 	chosen := ggui.Derived(func(r ggui.Read) shown {
 		c := r.Get(m.chosen)
 		a, ok := find(r.Get(m.pages), c)
-		s := shown{at: c, found: ok}
-		s.a.kind, s.a.contents = a.Kind, a.Contents
-		return s
+		return shown{at: c, found: ok, kind: a.Kind}
 	})
 	return ggui.View(chosen, func(s shown) ggui.Widget {
 		if !s.found {
+			m.flush = nil
 			return widget.Row()
 		}
-		a := ggpdf.Annotation{Kind: s.a.kind, Contents: s.a.contents}
-		comment := ggui.State(a.Contents)
+		var contents string
+		ggui.RunAction(func(u ggui.UI) {
+			a, _ := find(u.Peek(m.pages), s.at)
+			contents = a.Contents
+		})
+		comment := ggui.State(contents)
+		m.flush = func(u ggui.UI) { m.comment(u, s.at, u.Peek(comment)) }
 		field := ui.TextField(comment).Placeholder("Add a comment").Name("Comment").
 			OnCommit(func(text string) {
-				ggui.RunAction(func(u ggui.UI) {
-					if cur, ok := find(u.Peek(m.pages), u.Peek(m.chosen)); ok && cur.Contents != text {
-						m.update(u, func(a *ggpdf.Annotation) { a.Contents = text })
-					}
-				})
+				ggui.RunAction(func(u ggui.UI) { m.comment(u, s.at, text) })
 			})
 		shade := ggui.Bind(
 			func(r ggui.Read) int {
-				a, _ := find(r.Get(m.pages), r.Get(m.chosen))
+				a, _ := find(r.Get(m.pages), s.at)
 				return slices.IndexFunc(palette, func(s swatch) bool { return s.color == a.Color })
 			},
 			func(u ggui.UI, i int) {
 				if i >= 0 && i < len(palette) {
-					m.update(u, func(a *ggpdf.Annotation) { a.Color = palette[i].color })
+					m.update(u, s.at, func(a *ggpdf.Annotation) { a.Color = palette[i].color })
 				}
 			},
 		)
 		shades := ui.ToggleGroup(shade).Options([]int{0, 1, 2, 3, 4}).
 			Format(func(i int) string { return palette[i].name }).Name("Colour").Outline().Size(ui.ButtonSmall)
 		return widget.Box(widget.Row(
-			widget.Text(kindNames[a.Kind]).NoWrap(),
+			widget.Text(kindNames[s.kind]).NoWrap(),
 			widget.Expanded(field),
 			shades,
 			ui.Button("Remove", m.remove).Ghost(),
-			icon(icons.Close, "Close annotation", func(u ggui.UI) { u.Set(m.chosen, noPick) }),
+			icon(icons.Close, "Close annotation", m.unchoose),
 		).Space(0.5).Align(widget.AlignCenter)).Pad(4, 8)
 	})
+}
+
+// unchoose lets the annotation chosen go, with the comment being typed
+// on it.
+func (m *marks) unchoose(u ggui.UI) {
+	m.commit(u)
+	u.Set(m.chosen, noPick)
 }

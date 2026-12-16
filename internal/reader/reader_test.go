@@ -31,6 +31,9 @@ type fake struct {
 	marks map[int][]ggpdf.Annotation
 	saves int
 	last  int // the last ID given
+	// gate, when it is not nil, holds each add and save until it is
+	// sent on or closed.
+	gate chan struct{}
 }
 
 func (f *fake) NumPages() int                    { return f.pages }

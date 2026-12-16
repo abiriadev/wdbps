@@ -25,6 +25,7 @@ func (f *fake) Annotations(_ context.Context, page int) ([]ggpdf.Annotation, err
 }
 
 func (f *fake) AddAnnotation(_ context.Context, page int, a ggpdf.Annotation) (ggpdf.Annotation, error) {
+	f.wait()
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.marks == nil {
@@ -61,6 +62,7 @@ func (f *fake) RemoveAnnotation(_ context.Context, page int, id string) error {
 }
 
 func (f *fake) Save(_ context.Context, w io.Writer) error {
+	f.wait()
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.saves++
@@ -199,6 +201,7 @@ func TestLeavingADocumentWithChangesAsksFirst(t *testing.T) {
 	f.p.Frame()
 	f.tapInDialog(t, "Save")
 	f.until(t, "the save", func() bool { return read(t, path) == "saved with 1 annotations" })
+	f.until(t, "the window to close", func() bool { return !f.p.Port().Post(func(ggui.UI) {}) })
 }
 
 func TestDontSaveLeavesTheFileAsItWas(t *testing.T) {
@@ -240,3 +243,116 @@ func (f *fixture) tapInDialog(t *testing.T, label string) {
 	}
 	f.p.Click(last.Center())
 }
+
+// wait holds a call while the gate is shut.
+func (f *fake) wait() {
+	f.mu.Lock()
+	gate := f.gate
+	f.mu.Unlock()
+	if gate != nil {
+		<-gate
+	}
+}
+
+// marked opens a file with "hello world" on its first page and marks
+// "hello" on it.
+func marked(t *testing.T, doc *fake) (*fixture, *session, string) {
+	t.Helper()
+	path := file(t)
+	doc.pages, doc.text = 3, map[int]string{0: "hello world"}
+	f := newFixture(t, library{path: doc, "/books/b.pdf": {pages: 2}})
+	s := f.open(t, path)
+	f.until(t, "the text of the first page", func() bool { _, ok := s.texts.cached(0); return ok })
+	f.p.Do(func(u ggui.UI) {
+		u.Set(s.selected, selection{page: 0, anchor: 0, caret: 5})
+		s.marks.mark(u, ggpdf.Highlight)
+	})
+	return f, s, path
+}
+
+func TestAnEditInFlightIsAChangeToSave(t *testing.T) {
+	doc := &fake{gate: make(chan struct{})}
+	f, s, path := marked(t, doc)
+	// The add is still with the document.
+	if !f.p.Read(s.marks.dirty) {
+		t.Fatal("an add on its way is no change to save")
+	}
+	f.p.Do(f.r.Close)
+	f.p.Frame()
+	f.tapInDialog(t, "Save")
+	close(doc.gate)
+	f.until(t, "the document to close", func() bool { return f.p.Read(f.r.reading) == nil })
+	if got := read(t, path); got != "saved with 1 annotations" {
+		t.Errorf("the file holds %q, want the add that was on its way", got)
+	}
+}
+
+func TestAnEditMadeWhileSavingStaysToSave(t *testing.T) {
+	doc := &fake{}
+	f, s, _ := marked(t, doc)
+	f.until(t, "the highlight", func() bool { return len(f.p.Read(s.marks.on(0))) == 1 })
+	doc.mu.Lock()
+	doc.gate = make(chan struct{})
+	doc.mu.Unlock()
+	f.p.Key("cmd+s")
+	// Another mark while the file is written.
+	f.p.Do(func(u ggui.UI) {
+		u.Set(s.selected, selection{page: 0, anchor: 6, caret: 11})
+		s.marks.mark(u, ggpdf.Underline)
+	})
+	close(doc.gate)
+	f.until(t, "the underline", func() bool { return len(doc.annotations(0)) == 2 })
+	f.until(t, "the save", func() bool {
+		doc.mu.Lock()
+		defer doc.mu.Unlock()
+		return doc.saves == 1
+	})
+	f.until(t, "what follows the save", func() bool { return len(f.p.Read(s.marks.on(0))) == 2 })
+	if !f.p.Read(s.marks.dirty) {
+		t.Error("the underline made while saving is not a change to save")
+	}
+}
+
+func TestACommentAndAColourMadeTogetherAreBothKept(t *testing.T) {
+	doc := &fake{}
+	f, s, _ := marked(t, doc)
+	f.until(t, "the highlight", func() bool { return len(f.p.Read(s.marks.on(0))) == 1 })
+	f.p.Click(f.on(t, s, 0, ggpdf.Point{X: 45, Y: 46}))
+	f.p.Tap("Comment")
+	f.p.Text("note")
+	f.p.Tap("Green") // the field commits as it loses the focus
+	f.until(t, "both edits", func() bool {
+		a := doc.annotations(0)[0]
+		return a.Contents == "note" && a.Color == palette[1].color
+	})
+	f.p.Frame()
+	if a := doc.annotations(0)[0]; a.Contents != "note" || a.Color != palette[1].color {
+		t.Fatalf("after both edits the document has %+v", a)
+	}
+}
+
+func TestACommentBeingTypedIsKept(t *testing.T) {
+	doc := &fake{}
+	f, s, path := marked(t, doc)
+	f.until(t, "the highlight", func() bool { return len(f.p.Read(s.marks.on(0))) == 1 })
+	f.p.Click(f.on(t, s, 0, ggpdf.Point{X: 45, Y: 46}))
+	f.p.Tap("Comment")
+	f.p.Text("typed")
+	f.p.Key("cmd+s")
+	f.until(t, "the save", func() bool { return !f.p.Read(s.marks.dirty) })
+	if got := doc.annotations(0)[0].Contents; got != "typed" {
+		t.Errorf("saved with the comment %q, want the one typed", got)
+	}
+	if got := read(t, path); got != "saved with 1 annotations" {
+		t.Errorf("the file holds %q", got)
+	}
+
+	// Typed on, then Escape: the comment stays and is a change to save.
+	f.p.Text(" more")
+	f.p.Key("escape")
+	f.until(t, "the comment", func() bool { return doc.annotations(0)[0].Contents == "typed more" })
+	if !f.p.Read(s.marks.dirty) {
+		t.Error("a comment committed by Escape is no change to save")
+	}
+}
+

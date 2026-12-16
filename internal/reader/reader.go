@@ -174,7 +174,7 @@ func (r *Reader) opened(u ggui.UI, path string, doc ggpdf.Document, err error) {
 	}
 	if old != nil {
 		// Once the pages of the old document are gone from the window.
-		r.port.Post(func(ggui.UI) { go old.doc.Close() })
+		r.port.Post(func(ggui.UI) { old.close() })
 	}
 }
 
@@ -192,7 +192,7 @@ func (r *Reader) closeNow(u ggui.UI) {
 	if w := ggui.CurrentWindow(); w != nil {
 		w.SetTitle("wdbps")
 	}
-	r.port.Post(func(ggui.UI) { go old.doc.Close() })
+	r.port.Post(func(ggui.UI) { old.close() })
 }
 
 // Reading is the path of the document being read, empty on the start

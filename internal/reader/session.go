@@ -216,9 +216,10 @@ func (s *session) shortcuts(content ggui.Widget) ggui.Widget {
 		Add(ggui.MustChord("cmd+a"), do(s.selectPage)).
 		Add(ggui.MustChord("escape"), do(func(u ggui.UI) {
 			u.Set(s.selected, noSelection)
-			u.Set(s.marks.chosen, noPick)
+			s.marks.unchoose(u)
 		})).
 		Add(ggui.MustChord("delete"), do(s.marks.remove)).
+		Add(ggui.MustChord("backspace"), do(s.marks.remove)).
 		Add(ggui.MustChord("cmd+s"), do(func(u ggui.UI) { s.marks.save(u, nil) })).
 		Add(ggui.MustChord("cmd+w"), do(s.r.Close))
 }
@@ -310,4 +311,14 @@ func (s *session) overlay(page int) ggui.Widget {
 			Over(pdfview.Highlights(s.view, areas, linkFill)).
 			Over(pdfview.Pointer(s.view, s.pointer(page, text, links)))
 	})
+}
+
+// close closes the document once what was asked of it is done. It runs
+// on the UI goroutine, once the session is gone from the window.
+func (s *session) close() {
+	done := s.marks.stop()
+	go func() {
+		<-done
+		s.doc.Close()
+	}()
 }
