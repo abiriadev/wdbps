@@ -118,8 +118,12 @@ func (s *session) pointer(page int, text ggui.Readable[*ggpdf.Text], links ggui.
 			u.Set(s.selected, selection{page: page, anchor: sel.anchor, caret: t.CaretAt(at)})
 			return true
 		case ggui.PointerTap:
-			if held.link != nil && !held.moved {
+			switch {
+			case held.moved:
+			case held.link != nil:
 				s.follow(u, held.link.Target, held.link.URI)
+			default:
+				s.marks.choose(u, page, at)
 			}
 			return true
 		case ggui.PointerUp:

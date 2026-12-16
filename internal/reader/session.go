@@ -36,6 +36,8 @@ type session struct {
 	find  *finder
 	// selected is the text selected.
 	selected *ggui.StateValue[selection]
+	// marks are the annotations.
+	marks *marks
 }
 
 // Zooms the toolbar and the keyboard step by.
@@ -59,6 +61,7 @@ func newSession(r *Reader, left recent.Entry, doc ggpdf.Document) *session {
 		selected: ggui.State(noSelection),
 	}
 	s.find = newFinder(s)
+	s.marks = newMarks(s)
 	s.view.SetOverlay(s.overlay)
 	return s
 }
@@ -103,6 +106,14 @@ func (s *session) build() ggui.Widget {
 			return nil
 		})
 
+		// The title says when there are changes to save.
+		b.Watch(s.marks.dirty, func(u ggui.UI, dirty bool) ggui.Cleanup {
+			if w := ggui.CurrentWindow(); w != nil {
+				w.SetTitle(s.title(dirty) + " - wdbps")
+			}
+			return nil
+		})
+
 		body := ggui.View(s.r.outline, func(shown bool) ggui.Widget {
 			pages := widget.Box(view.Pages()).Fill(deskFill)
 			if !shown {
@@ -114,6 +125,9 @@ func (s *session) build() ggui.Widget {
 			s.toolbar(),
 			ggui.If(s.find.shown, func() ggui.Widget {
 				return widget.Column(ui.Divider(), s.find.bar()).Stretch()
+			}),
+			ggui.If(ggui.Map(s.marks.chosen, func(c pick) bool { return c.page >= 0 }), func() ggui.Widget {
+				return widget.Column(ui.Divider(), s.marks.panel()).Stretch()
 			}),
 			ui.Divider(),
 			widget.Expanded(body),
@@ -144,7 +158,7 @@ func (s *session) toolbar() ggui.Widget {
 			return ui.Button("Back", s.goBack).Ghost().Icon(icons.RoleSpec(icons.Undo))
 		}),
 		widget.Spacer(),
-		widget.Text(filepath.Base(s.path)).NoWrap(),
+		widget.TextOf(ggui.Map(s.marks.dirty, s.title)).NoWrap(),
 		widget.Spacer(),
 		icon(icons.Minus, "Zoom out", func(u ggui.UI) { view.ZoomBy(u, 1/zoomStep) }),
 		widget.Box(widget.TextOf(zoom)).Width(48),
@@ -153,6 +167,7 @@ func (s *session) toolbar() ggui.Widget {
 		ui.Button("Fit page", view.ZoomToPage).Ghost(),
 		widget.Box(ui.Divider().Vertical()).Height(20),
 		icon(icons.Search, "Find", s.find.open),
+		s.marks.tools(),
 	).Space(0.5).Align(widget.AlignCenter)).Pad(4, 8)
 }
 
@@ -199,8 +214,23 @@ func (s *session) shortcuts(content ggui.Widget) ggui.Widget {
 		Add(ggui.MustChord("cmd+shift+g"), do(func(u ggui.UI) { s.find.step(u, -1) })).
 		Add(ggui.MustChord("cmd+c"), do(s.copySelection)).
 		Add(ggui.MustChord("cmd+a"), do(s.selectPage)).
-		Add(ggui.MustChord("escape"), do(func(u ggui.UI) { u.Set(s.selected, noSelection) })).
+		Add(ggui.MustChord("escape"), do(func(u ggui.UI) {
+			u.Set(s.selected, noSelection)
+			u.Set(s.marks.chosen, noPick)
+		})).
+		Add(ggui.MustChord("delete"), do(s.marks.remove)).
+		Add(ggui.MustChord("cmd+s"), do(func(u ggui.UI) { s.marks.save(u, nil) })).
 		Add(ggui.MustChord("cmd+w"), do(s.r.Close))
+}
+
+// title is the name of the document, marked while it has changes to
+// save.
+func (s *session) title(dirty bool) string {
+	name := filepath.Base(s.path)
+	if dirty {
+		return "*" + name
+	}
+	return name
 }
 
 // turn goes by pages from the current one.
@@ -245,8 +275,9 @@ func (s *session) follow(u ggui.UI, t ggpdf.Target, uri string) {
 }
 
 // overlay is what lies over a page near the window: what a search found
-// on it, the text selected, and its links; a tap on a link follows it and
-// a drag elsewhere selects text.
+// on it, the text selected, the annotation chosen, and its links; a tap
+// on a link follows it, a tap on an annotation chooses it, and a drag
+// selects text.
 func (s *session) overlay(page int) ggui.Widget {
 	return ggui.Component(func(b ggui.Build) ggui.Widget {
 		links := ggui.State([]ggpdf.Link(nil))
@@ -254,6 +285,7 @@ func (s *session) overlay(page int) ggui.Widget {
 		ctx, cancel := context.WithCancel(context.Background())
 		b.OnCleanup(cancel)
 		port := b.Port()
+		port.Post(func(u ggui.UI) { s.marks.load(u, page) })
 		go func() {
 			if loaded, err := s.doc.Links(ctx, page); err == nil {
 				port.Post(func(u ggui.UI) { u.Set(links, loaded) })
@@ -274,6 +306,7 @@ func (s *session) overlay(page int) ggui.Widget {
 			Over(pdfview.Highlights(s.view, hits, hitFill)).
 			Over(pdfview.Highlights(s.view, current, currentFill)).
 			Over(pdfview.Highlights(s.view, s.selectionOn(page, text), selectionFill)).
+			Over(pdfview.Highlights(s.view, s.marks.chosenOn(page), chosenFill)).
 			Over(pdfview.Highlights(s.view, areas, linkFill)).
 			Over(pdfview.Pointer(s.view, s.pointer(page, text, links)))
 	})

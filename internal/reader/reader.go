@@ -107,11 +107,38 @@ func (r *Reader) Build(b ggui.Build) ggui.Widget {
 		widget.Expanded(content),
 	).Stretch()
 	open := widget.Shortcut(root, ggui.MustChord("cmd+o"), func() { ggui.RunAction(r.choose) })
+	// A window closed with changes to save asks first.
+	host := ggui.CurrentHost()
+	host.OnCloseRequest(func() bool {
+		allow := true
+		ggui.RunAction(func(u ggui.UI) {
+			if s := u.Peek(r.reading); s != nil && u.Peek(s.marks.dirty) {
+				allow = false
+				s.marks.leave(u, func(ggui.UI) { host.Close() })
+			}
+		})
+		return allow
+	})
 	return widget.Pointer(open).OnDrop(r.drop)
 }
 
-// Open opens the document at path in place of the one being read.
+// leave runs then once the document being read, if there is one, has
+// had its changes saved or let go.
+func (r *Reader) leave(u ggui.UI, then func(ggui.UI)) {
+	if s := u.Peek(r.reading); s != nil {
+		s.marks.leave(u, then)
+		return
+	}
+	then(u)
+}
+
+// Open opens the document at path in place of the one being read, once
+// that one's changes are saved or let go.
 func (r *Reader) Open(u ggui.UI, path string) {
+	r.leave(u, func(u ggui.UI) { r.openNow(u, path) })
+}
+
+func (r *Reader) openNow(u ggui.UI, path string) {
 	r.opens++
 	n := r.opens
 	u.Set(r.status, status{opening: path})
@@ -151,8 +178,11 @@ func (r *Reader) opened(u ggui.UI, path string, doc ggpdf.Document, err error) {
 	}
 }
 
-// Close closes the document being read and shows the start screen.
-func (r *Reader) Close(u ggui.UI) {
+// Close closes the document being read and shows the start screen, once
+// its changes are saved or let go.
+func (r *Reader) Close(u ggui.UI) { r.leave(u, r.closeNow) }
+
+func (r *Reader) closeNow(u ggui.UI) {
 	old := u.Peek(r.reading)
 	if old == nil {
 		return

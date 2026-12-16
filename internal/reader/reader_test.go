@@ -26,6 +26,11 @@ type fake struct {
 
 	mu     sync.Mutex
 	closed bool
+	// marks are the annotations of pages, and saves the times it was
+	// saved; under mu.
+	marks map[int][]ggpdf.Annotation
+	saves int
+	last  int // the last ID given
 }
 
 func (f *fake) NumPages() int                    { return f.pages }
