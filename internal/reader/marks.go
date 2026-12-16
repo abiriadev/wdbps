@@ -377,8 +377,13 @@ func (m *marks) save(u ggui.UI, then func(ggui.UI)) {
 
 // replace writes a file anew with write: into a file beside it, which
 // then takes its place, so that a write that fails leaves it as it was.
-// The new file keeps the old one's permissions.
+// The new file keeps the old one's permissions, and a link the file it
+// leads to.
 func replace(path string, write func(io.Writer) error) error {
+	path, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return err
+	}
 	info, err := os.Stat(path)
 	if err != nil {
 		return err

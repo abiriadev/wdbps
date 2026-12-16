@@ -356,3 +356,19 @@ func TestACommentBeingTypedIsKept(t *testing.T) {
 	}
 }
 
+func TestSavingThroughALinkWritesTheFileItLeadsTo(t *testing.T) {
+	target := file(t)
+	link := filepath.Join(t.TempDir(), "link.pdf")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skip(err)
+	}
+	if err := replace(link, func(w io.Writer) error { _, err := io.WriteString(w, "new"); return err }); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(t, target); got != "new" {
+		t.Errorf("the file the link leads to holds %q", got)
+	}
+	if info, err := os.Lstat(link); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("the link is now %v, %v", info.Mode(), err)
+	}
+}
