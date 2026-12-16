@@ -21,14 +21,18 @@ type fake struct {
 	pages   int
 	outline []ggpdf.OutlineItem
 	links   map[int][]ggpdf.Link
+	// text is the text of pages, laid out by setText.
+	text map[int]string
 
 	mu     sync.Mutex
 	closed bool
 }
 
-func (f *fake) NumPages() int                                        { return f.pages }
-func (f *fake) PageSize(int) (ggpdf.Size, error)                     { return ggpdf.Size{W: 200, H: 300}, nil }
-func (f *fake) Text(context.Context, int) (*ggpdf.Text, error)       { return &ggpdf.Text{}, nil }
+func (f *fake) NumPages() int                    { return f.pages }
+func (f *fake) PageSize(int) (ggpdf.Size, error) { return ggpdf.Size{W: 200, H: 300}, nil }
+func (f *fake) Text(_ context.Context, page int) (*ggpdf.Text, error) {
+	return setText(f.text[page]), nil
+}
 func (f *fake) Outline(context.Context) ([]ggpdf.OutlineItem, error) { return f.outline, nil }
 func (f *fake) Links(_ context.Context, page int) ([]ggpdf.Link, error) {
 	return f.links[page], nil
