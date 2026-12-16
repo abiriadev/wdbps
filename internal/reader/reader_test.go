@@ -34,6 +34,9 @@ type fake struct {
 	// gate, when it is not nil, holds each add and save until it is
 	// sent on or closed.
 	gate chan struct{}
+	// numbered gives annotations IDs by their place, "#0" on, as PDFium
+	// does those without a name of their own.
+	numbered bool
 }
 
 func (f *fake) NumPages() int                    { return f.pages }

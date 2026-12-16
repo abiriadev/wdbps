@@ -134,7 +134,7 @@ func (m *marks) queue(job func(context.Context) error, after func(ggui.UI, error
 	port := m.s.r.port
 	go func() {
 		<-prev
-		err := job(context.Background())
+		err := run(job)
 		close(next)
 		port.Post(func(u ggui.UI) {
 			if !m.stopped {
@@ -142,6 +142,17 @@ func (m *marks) queue(job func(context.Context) error, after func(ggui.UI, error
 			}
 		})
 	}()
+}
+
+// run runs job, and makes an error of a panic in it, so that what was
+// asked after it still runs.
+func run(job func(context.Context) error) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("%v", p)
+		}
+	}()
+	return job(context.Background())
 }
 
 // stop lets the document go: what is still asked of it is done, and the
@@ -267,6 +278,7 @@ func at(annotations []ggpdf.Annotation, p ggpdf.Point) (ggpdf.Annotation, bool) 
 func (m *marks) choose(u ggui.UI, page int, p ggpdf.Point) bool {
 	if m.shifted[page] {
 		// Chosen now, it could be another once read again.
+		m.unchoose(u)
 		return false
 	}
 	a, ok := at(u.Peek(m.pages)[page], p)
@@ -333,6 +345,7 @@ func (m *marks) remove(u ggui.UI) {
 	if c.page < 0 || m.an == nil {
 		return
 	}
+	m.flush = nil
 	m.shifted[c.page] = true
 	u.Set(m.chosen, noPick)
 	annotations := slices.DeleteFunc(slices.Clone(u.Peek(m.pages)[c.page]), func(a ggpdf.Annotation) bool { return a.ID == c.id })
@@ -365,10 +378,15 @@ func (m *marks) save(u ggui.UI, then func(ggui.UI)) {
 			u.Set(m.s.r.status, status{failed: fmt.Sprintf("Could not save %s: %v", filepath.Base(path), err)})
 			return
 		}
-		// An edit asked for while it was written is not in the file.
-		if m.changes == changes {
-			u.Set(m.dirty, false)
+		// An edit asked for while it was written is not in the file: what
+		// was to follow the save asks again about it.
+		if m.changes != changes {
+			if then != nil {
+				m.leave(u, then)
+			}
+			return
 		}
+		u.Set(m.dirty, false)
 		if then != nil {
 			then(u)
 		}
@@ -476,13 +494,20 @@ func (m *marks) panel() ggui.Widget {
 			m.flush = nil
 			return widget.Row()
 		}
+		// Read without tracking it, so that an edit does not build the
+		// panel again and take the field's focus.
 		var contents string
 		ggui.RunAction(func(u ggui.UI) {
 			a, _ := find(u.Peek(m.pages), s.at)
 			contents = a.Contents
 		})
 		comment := ggui.State(contents)
-		m.flush = func(u ggui.UI) { m.comment(u, s.at, u.Peek(comment)) }
+		// Kept past the panel, it is for the annotation chosen alone.
+		m.flush = func(u ggui.UI) {
+			if u.Peek(m.chosen) == s.at {
+				m.comment(u, s.at, u.Peek(comment))
+			}
+		}
 		field := ui.TextField(comment).Placeholder("Add a comment").Name("Comment").
 			OnCommit(func(text string) {
 				ggui.RunAction(func(u ggui.UI) { m.comment(u, s.at, text) })
@@ -514,5 +539,6 @@ func (m *marks) panel() ggui.Widget {
 // on it.
 func (m *marks) unchoose(u ggui.UI) {
 	m.commit(u)
+	m.flush = nil
 	u.Set(m.chosen, noPick)
 }

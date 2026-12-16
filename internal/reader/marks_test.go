@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/abiriadev/ggpdf"
@@ -21,7 +22,24 @@ import (
 func (f *fake) Annotations(_ context.Context, page int) ([]ggpdf.Annotation, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return slices.Clone(f.marks[page]), nil
+	got := slices.Clone(f.marks[page])
+	if f.numbered {
+		for i := range got {
+			got[i].ID = "#" + strconv.Itoa(i)
+		}
+	}
+	return got, nil
+}
+
+// at is where on a page the annotation with an ID is, or -1.
+func (f *fake) at(page int, id string) int {
+	if n, ok := strings.CutPrefix(id, "#"); ok && f.numbered {
+		if i, err := strconv.Atoi(n); err == nil && i < len(f.marks[page]) {
+			return i
+		}
+		return -1
+	}
+	return slices.IndexFunc(f.marks[page], func(a ggpdf.Annotation) bool { return a.ID == id })
 }
 
 func (f *fake) AddAnnotation(_ context.Context, page int, a ggpdf.Annotation) (ggpdf.Annotation, error) {
@@ -40,12 +58,10 @@ func (f *fake) AddAnnotation(_ context.Context, page int, a ggpdf.Annotation) (g
 func (f *fake) UpdateAnnotation(_ context.Context, page int, a ggpdf.Annotation) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	for i, old := range f.marks[page] {
-		if old.ID == a.ID {
-			old.Color, old.Contents, old.Author = a.Color, a.Contents, a.Author
-			f.marks[page][i] = old
-			return nil
-		}
+	if i := f.at(page, a.ID); i >= 0 {
+		old := &f.marks[page][i]
+		old.Color, old.Contents, old.Author = a.Color, a.Contents, a.Author
+		return nil
 	}
 	return errors.New("no such annotation")
 }
@@ -53,7 +69,7 @@ func (f *fake) UpdateAnnotation(_ context.Context, page int, a ggpdf.Annotation)
 func (f *fake) RemoveAnnotation(_ context.Context, page int, id string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	i := slices.IndexFunc(f.marks[page], func(a ggpdf.Annotation) bool { return a.ID == id })
+	i := f.at(page, id)
 	if i < 0 {
 		return errors.New("no such annotation")
 	}
@@ -370,5 +386,54 @@ func TestSavingThroughALinkWritesTheFileItLeadsTo(t *testing.T) {
 	}
 	if info, err := os.Lstat(link); err != nil || info.Mode()&os.ModeSymlink == 0 {
 		t.Errorf("the link is now %v, %v", info.Mode(), err)
+	}
+}
+
+func TestTheCommentOfARemovedAnnotationGoesWithIt(t *testing.T) {
+	doc := &fake{numbered: true}
+	f, s, _ := marked(t, doc)
+	f.p.Do(func(u ggui.UI) {
+		u.Set(s.selected, selection{page: 0, anchor: 6, caret: 11})
+		s.marks.mark(u, ggpdf.Underline)
+	})
+	f.until(t, "both marks", func() bool { return len(f.p.Read(s.marks.on(0))) == 2 })
+	f.p.Click(f.on(t, s, 0, ggpdf.Point{X: 45, Y: 46}))
+	f.p.Tap("Comment")
+	f.p.Text("first")
+	f.p.Key("enter")
+	f.until(t, "the comment", func() bool { return doc.annotations(0)[0].Contents == "first" })
+	f.p.Tap("Remove")
+	f.p.Key("cmd+s")
+	f.until(t, "the save", func() bool { return !f.p.Read(s.marks.dirty) })
+	if got := doc.annotations(0); len(got) != 1 || got[0].Contents != "" {
+		t.Errorf("after the removal the document has %+v, want the underline with no comment", got)
+	}
+}
+
+func TestAnEditMadeWhileSavingBeforeClosingIsAskedAbout(t *testing.T) {
+	doc := &fake{}
+	f, s, path := marked(t, doc)
+	f.until(t, "the highlight", func() bool { return len(f.p.Read(s.marks.on(0))) == 1 })
+	doc.mu.Lock()
+	doc.gate = make(chan struct{})
+	doc.mu.Unlock()
+	f.p.Do(f.r.Close)
+	f.p.Frame()
+	f.tapInDialog(t, "Save")
+	f.p.Do(func(u ggui.UI) {
+		u.Set(s.selected, selection{page: 0, anchor: 6, caret: 11})
+		s.marks.mark(u, ggpdf.Underline)
+	})
+	close(doc.gate)
+	f.until(t, "the save", func() bool { return read(t, path) == "saved with 1 annotations" })
+	f.until(t, "the question again", func() bool { return f.p.Read(s.marks.asking) })
+	if f.p.Read(f.r.reading) != s {
+		t.Fatal("closed with the underline unsaved")
+	}
+	f.p.Frame()
+	f.tapInDialog(t, "Save")
+	f.until(t, "the document to close", func() bool { return f.p.Read(f.r.reading) == nil })
+	if got := read(t, path); got != "saved with 2 annotations" {
+		t.Errorf("the file holds %q", got)
 	}
 }
