@@ -7,3 +7,7 @@
 
 # `go build` drops a binary named after the module.
 /wdbps
+
+# `nix build` links its output here, and direnv keeps the shell here.
+/result
+/.direnv/
